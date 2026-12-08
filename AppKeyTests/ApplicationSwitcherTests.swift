@@ -14,12 +14,12 @@ final class ApplicationSwitcherTests: XCTestCase {
         )
     }
 
-    func testActivateExactPath() {
+    func testReopenExactPath() {
         let binding = sampleBinding(path: "/Applications/Target.app")
         let running = descriptor(pid: 42, bundleID: "shared.bundle", path: "/Applications/Target.app")
         XCTAssertEqual(
             resolver.resolve(binding: binding, runningApplications: [running], fileExists: true),
-            .activate(processIdentifier: 42)
+            .reopen(processIdentifier: 42)
         )
     }
 
@@ -74,7 +74,7 @@ final class ApplicationSwitcherTests: XCTestCase {
         XCTAssertTrue(runtime.broughtToFrontProcessIdentifiers.isEmpty)
     }
 
-    func testRunningApplicationUsesBringToFront() {
+    func testRunningApplicationUsesReopen() {
         let runtime = ApplicationSwitchingRuntimeSpy()
         runtime.runningApplications = [
             descriptor(pid: 42, bundleID: "shared.bundle", path: "/Applications/Target.app")
@@ -83,7 +83,24 @@ final class ApplicationSwitcherTests: XCTestCase {
 
         switcher.perform(sampleBinding(path: "/Applications/Target.app"))
 
-        XCTAssertEqual(runtime.broughtToFrontProcessIdentifiers, [42])
+        XCTAssertEqual(runtime.reopenedProcessIdentifiers, [42])
+        XCTAssertTrue(runtime.launchedPaths.isEmpty)
+    }
+
+    func testReopenFallsBackToLaunchWhenProcessIsUnavailable() {
+        let runtime = ApplicationSwitchingRuntimeSpy()
+        runtime.runningApplications = [
+            descriptor(pid: 42, bundleID: "shared.bundle", path: "/Applications/Target.app")
+        ]
+        runtime.reopenResult = false
+        runtime.launchResult = (processIdentifier: 88, errorMessage: nil)
+        let switcher = ApplicationSwitcher(runtime: runtime)
+
+        switcher.perform(sampleBinding(path: "/Applications/Target.app"))
+
+        XCTAssertEqual(runtime.reopenedProcessIdentifiers, [42])
+        XCTAssertEqual(runtime.launchedPaths, ["/Applications/Target.app"])
+        XCTAssertEqual(runtime.broughtToFrontProcessIdentifiers, [88])
     }
 
     private func sampleBinding(path: String) -> AppBinding {
@@ -110,8 +127,10 @@ private final class ApplicationSwitchingRuntimeSpy: ApplicationSwitchingRuntime 
     var runningApplications: [RunningApplicationDescriptor] = []
     var existingPaths = Set(["/Applications/Target.app"])
     var launchResult: (processIdentifier: pid_t?, errorMessage: String?) = (nil, nil)
+    var reopenResult = true
     var launchedPaths: [String] = []
     var broughtToFrontProcessIdentifiers: [pid_t] = []
+    var reopenedProcessIdentifiers: [pid_t] = []
     var hiddenProcessIdentifiers: [pid_t] = []
     var missingApplicationSignalCount = 0
 
@@ -126,6 +145,11 @@ private final class ApplicationSwitchingRuntimeSpy: ApplicationSwitchingRuntime 
 
     func bringToFront(processIdentifier: pid_t) {
         broughtToFrontProcessIdentifiers.append(processIdentifier)
+    }
+
+    func reopen(processIdentifier: pid_t) -> Bool {
+        reopenedProcessIdentifiers.append(processIdentifier)
+        return reopenResult
     }
 
     func hide(processIdentifier: pid_t) {

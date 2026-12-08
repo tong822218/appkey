@@ -10,7 +10,7 @@ struct RunningApplicationDescriptor: Equatable, Sendable {
 
 enum AppSwitchDecision: Equatable, Sendable {
     case launch(path: String)
-    case activate(processIdentifier: pid_t)
+    case reopen(processIdentifier: pid_t)
     case hide(processIdentifier: pid_t)
     case missing
 }
@@ -42,7 +42,7 @@ struct AppSwitchResolver {
         if let selected {
             return selected.isFrontmost
                 ? .hide(processIdentifier: selected.processIdentifier)
-                : .activate(processIdentifier: selected.processIdentifier)
+                : .reopen(processIdentifier: selected.processIdentifier)
         }
 
         return fileExists ? .launch(path: targetPath) : .missing
@@ -56,12 +56,20 @@ protocol ApplicationSwitchingRuntime: AnyObject {
     func fileExists(at path: String) -> Bool
     func launch(path: String, completion: @escaping @MainActor (pid_t?, String?) -> Void)
     func bringToFront(processIdentifier: pid_t)
+    func reopen(processIdentifier: pid_t) -> Bool
     func hide(processIdentifier: pid_t)
     func signalMissingApplication()
 }
 
 @MainActor
 final class AppKitApplicationSwitchingRuntime: ApplicationSwitchingRuntime {
+    private static let activationRetryDelays: [Duration] = [
+        .zero,
+        .milliseconds(120),
+        .milliseconds(280),
+        .milliseconds(600)
+    ]
+
     var runningApplications: [RunningApplicationDescriptor] {
         NSWorkspace.shared.runningApplications.map {
             RunningApplicationDescriptor(
@@ -78,26 +86,38 @@ final class AppKitApplicationSwitchingRuntime: ApplicationSwitchingRuntime {
     }
 
     func launch(path: String, completion: @escaping @MainActor (pid_t?, String?) -> Void) {
-        let configuration = NSWorkspace.OpenConfiguration()
-        configuration.activates = true
-        configuration.hides = false
-        configuration.allowsRunningApplicationSubstitution = false
-        NSWorkspace.shared.openApplication(
-            at: URL(fileURLWithPath: path),
-            configuration: configuration
-        ) { application, error in
-            let processIdentifier = application?.processIdentifier
-            let errorMessage = error?.localizedDescription
-            Task { @MainActor in
-                completion(processIdentifier, errorMessage)
-            }
-        }
+        open(applicationURL: URL(fileURLWithPath: path), appleEvent: nil, completion: completion)
     }
 
     func bringToFront(processIdentifier: pid_t) {
-        NSLog("AppKey requesting activation for pid %d", processIdentifier)
-        requestActivation(processIdentifier: processIdentifier, attemptsRemaining: 8)
-        requestReopen(processIdentifier: processIdentifier)
+        guard let application = NSRunningApplication(processIdentifier: processIdentifier) else { return }
+        Task { @MainActor in
+            await Self.activate(application)
+        }
+    }
+
+    /// 发送与再次点击 Dock 图标相同的重开事件，让应用恢复窗口。
+    func reopen(processIdentifier: pid_t) -> Bool {
+        guard let application = NSRunningApplication(processIdentifier: processIdentifier),
+              !application.isTerminated,
+              let applicationURL = application.bundleURL?.standardizedFileURL else {
+            return false
+        }
+
+        let reopenEvent = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kCoreEventClass),
+            eventID: AEEventID(kAEReopenApplication),
+            targetDescriptor: NSAppleEventDescriptor(applicationURL: applicationURL),
+            returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        open(applicationURL: applicationURL, appleEvent: reopenEvent) { [weak self] reopenedPID, errorMessage in
+            if let errorMessage {
+                NSLog("AppKey failed to reopen %@: %@", applicationURL.path, errorMessage)
+            }
+            self?.bringToFront(processIdentifier: reopenedPID ?? processIdentifier)
+        }
+        return true
     }
 
     func hide(processIdentifier: pid_t) {
@@ -108,62 +128,42 @@ final class AppKitApplicationSwitchingRuntime: ApplicationSwitchingRuntime {
         NSSound.beep()
     }
 
-    private func requestActivation(processIdentifier: pid_t, attemptsRemaining: Int) {
-        guard let application = NSRunningApplication(processIdentifier: processIdentifier),
-              !application.isTerminated else {
-            return
-        }
-
-        application.unhide()
-        let activated = application.activate(options: [.activateAllWindows])
-        NSLog(
-            "AppKey activation attempt pid=%d result=%@ active=%@ hidden=%@ attempts=%d",
-            processIdentifier,
-            activated.description,
-            application.isActive.description,
-            application.isHidden.description,
-            attemptsRemaining
-        )
-
-        guard !application.isActive, attemptsRemaining > 0 else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            self?.requestActivation(
-                processIdentifier: processIdentifier,
-                attemptsRemaining: attemptsRemaining - 1
-            )
-        }
-    }
-
-    /// 重新打开已运行的 App，让目标 App 自行恢复最小化窗口或切换到窗口所在空间。
-    /// 这相当于用户再次点击 Dock 图标，不依赖辅助功能权限。
-    private func requestReopen(processIdentifier: pid_t) {
-        guard let application = NSRunningApplication(processIdentifier: processIdentifier),
-              let bundleURL = application.bundleURL,
-              !application.isTerminated else {
-            return
-        }
-
+    private func open(
+        applicationURL: URL,
+        appleEvent: NSAppleEventDescriptor?,
+        completion: @escaping @MainActor (pid_t?, String?) -> Void
+    ) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         configuration.hides = false
         configuration.createsNewApplicationInstance = false
         configuration.allowsRunningApplicationSubstitution = false
+        configuration.appleEvent = appleEvent
         NSWorkspace.shared.openApplication(
-            at: bundleURL,
+            at: applicationURL.standardizedFileURL,
             configuration: configuration
-        ) { [weak self] reopenedApplication, error in
-            let reopenedProcessIdentifier = reopenedApplication?.processIdentifier
-                ?? processIdentifier
+        ) { application, error in
+            let processIdentifier = application?.processIdentifier
             let errorMessage = error?.localizedDescription
             Task { @MainActor in
-                if let errorMessage {
-                    NSLog("AppKey failed to reopen %@: %@", bundleURL.path, errorMessage)
-                }
-                self?.requestActivation(
-                    processIdentifier: reopenedProcessIdentifier,
-                    attemptsRemaining: 4
-                )
+                completion(processIdentifier, errorMessage)
             }
+        }
+    }
+
+    private static func activate(_ application: NSRunningApplication) async {
+        // 启动服务可能在应用接受激活前返回，短时间重试可避免稍后抢走焦点。
+        for delay in activationRetryDelays {
+            if delay != .zero {
+                try? await Task.sleep(for: delay)
+            }
+
+            guard !application.isTerminated, !application.isActive else { return }
+
+            if application.isHidden {
+                _ = application.unhide()
+            }
+            _ = application.activate(options: [.activateAllWindows])
         }
     }
 }
@@ -187,21 +187,30 @@ final class ApplicationSwitcher {
 
         switch decision {
         case let .launch(path):
-            runtime.launch(path: path) { [weak self] processIdentifier, errorMessage in
-                if let errorMessage {
-                    NSLog("AppKey failed to launch %@: %@", path, errorMessage)
-                    return
-                }
-                if let processIdentifier {
-                    self?.runtime.bringToFront(processIdentifier: processIdentifier)
-                }
+            launchAndActivate(path: path)
+        case let .reopen(processIdentifier):
+            if !runtime.reopen(processIdentifier: processIdentifier) {
+                // 目标进程可能在匹配后退出，按绑定路径重新启动。
+                launchAndActivate(path: binding.appPath)
             }
-        case let .activate(processIdentifier):
-            runtime.bringToFront(processIdentifier: processIdentifier)
         case let .hide(processIdentifier):
             runtime.hide(processIdentifier: processIdentifier)
         case .missing:
             runtime.signalMissingApplication()
+        }
+    }
+
+    private func launchAndActivate(path: String) {
+        runtime.launch(path: path) { [weak self] processIdentifier, errorMessage in
+            if let errorMessage {
+                NSLog("AppKey failed to launch %@: %@", path, errorMessage)
+                return
+            }
+            guard let processIdentifier else {
+                NSLog("AppKey opened %@ without receiving a running application", path)
+                return
+            }
+            self?.runtime.bringToFront(processIdentifier: processIdentifier)
         }
     }
 }
